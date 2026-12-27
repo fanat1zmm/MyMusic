@@ -1,0 +1,169 @@
+<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><link rel="manifest" href="manifest.json"><link rel="apple-touch-icon" href="icon-180.png"><meta name="theme-color" content="#17121f">
+<title>MyMusic</title><meta name="apple-mobile-web-app-title" content="MyMusic">
+<style>
+:root{color-scheme:dark;--bg:#17121f;--panel:#241c30;--hi:#45325c;--a:#ffc46b;--t:#f3eef8;--d:#a99bbb}
+*{box-sizing:border-box}body{margin:0;height:100vh;display:grid;grid-template:1fr auto/230px 1fr;background:var(--bg);color:var(--t);font:15px system-ui,sans-serif}
+button,input,select{font:inherit;color:inherit;background:var(--panel);border:0;border-radius:8px;padding:8px 12px}
+button,select{cursor:pointer}.on{color:var(--a);background:var(--hi)}
+nav{background:var(--panel);padding:14px;overflow:auto;display:flex;flex-direction:column;gap:6px}nav button{text-align:left}
+main{overflow:auto;padding:16px}.tools{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}.tools input[type=search]{flex:1}
+.row{display:flex;gap:12px;align-items:center;padding:6px;border-radius:8px}.row:hover{background:var(--panel)}
+.row .info{flex:1;min-width:0;cursor:pointer}.info div{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}small{color:var(--d)}
+.art{width:48px;height:48px;border-radius:8px;background:var(--hi);object-fit:cover;flex:none}
+footer{grid-column:1/-1;background:var(--panel);padding:10px 16px;display:flex;gap:16px;align-items:center;flex-wrap:wrap}
+footer .art{width:80px;height:80px}#now{width:220px;overflow:hidden}.mid{flex:1;min-width:300px;text-align:center}
+input[type=range]{accent-color:var(--a);padding:0;vertical-align:middle}#seek{width:70%}
+@media(max-width:700px){body{grid-template:auto 1fr auto/1fr}nav{flex-direction:row}}
+@media(max-width:700px){body{height:100dvh;grid-template:auto minmax(0,1fr) auto/minmax(0,1fr)}
+nav{padding:calc(8px + env(safe-area-inset-top)) 8px 8px;white-space:nowrap}nav button{flex:none}
+footer{gap:8px;padding:8px 8px calc(8px + env(safe-area-inset-bottom));justify-content:center}footer .art,footer label,#addD{display:none}
+#now{width:100%;text-align:center;white-space:nowrap}.row select{width:48px}input,select{font-size:16px}}
+</style>
+<nav id="nav"></nav>
+<main><div class="tools">
+<button id="addF">Добавить файлы</button><button id="addD">Добавить папку</button>
+<input type="search" id="q" placeholder="Песня, исполнитель или альбом">
+<select id="sort"><option value="title">По названию</option><option value="artist">По исполнителю</option><option value="added">Сначала новые</option></select>
+<input type="file" id="files" multiple accept="audio/*,.flac,.m4a" hidden><input type="file" id="dir" webkitdirectory hidden>
+</div><div id="status"></div><div id="list"></div></main>
+<footer><img class="art" id="cover" alt=""><div id="now">Ничего не играет</div>
+<div class="mid"><button id="shuf" title="Перемешать">🔀</button> <button id="prev" title="Предыдущий">⏮</button> <button id="pp" title="Пауза или пуск">▶</button> <button id="next" title="Следующий">⏭</button> <button id="rep" title="Повтор">Повтор: нет</button>
+<div><span id="cur">0:00</span> <input type="range" id="seek" max="1000" value="0"> <span id="dur">0:00</span></div></div>
+<label>Громкость <input type="range" id="vol" max="1" step="0.01"></label></footer>
+<audio id="au"></audio>
+<dialog id="dlg" style="background:var(--panel);color:var(--t);border:0;border-radius:12px"><form method="dialog"><p>Новый плейлист</p>
+<input id="name" required maxlength="60" style="background:var(--bg)"> <button value="ok">Создать</button> <button value="" formnovalidate>Отмена</button></form></dialog>
+<script>
+const $=id=>document.getElementById(id), au=$('au');
+let db,tracks=[],lists={},view=null,queue=[],cur=null,shuf=false,rep=0,url,saved=0;
+const FAV='Избранное', fmt=s=>isFinite(s)?Math.floor(s/60)+':'+String(Math.floor(s%60)).padStart(2,'0'):'0:00';
+const req=r=>new Promise((ok,no)=>{r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)});
+const store=(n,m='readonly')=>db.transaction(n,m).objectStore(n);
+const el=(tag,text,cls)=>{const e=document.createElement(tag);if(text!=null)e.textContent=text;if(cls)e.className=cls;return e};
+const btn=(text,fn,title)=>{const b=el('button',text);b.onclick=fn;if(title)b.title=title;return b};
+const keep=()=>localStorage.setItem('tiho',JSON.stringify({lists,cur,queue,pos:au.currentTime,shuf,rep,vol:au.volume}));
+
+// Теги ID3v2.3 и 2.4 (обычные MP3)
+async function tags(f){
+  const out={}, h=new Uint8Array(await f.slice(0,10).arrayBuffer());
+  if(String.fromCharCode(...h.slice(0,3))!=='ID3'||h[3]<3)return out;
+  const sync=a=>a.reduce((n,b)=>n*128+b,0), plain=a=>a.reduce((n,b)=>n*256+b,0);
+  const d=new Uint8Array(await f.slice(10,10+sync(h.slice(6,10))).arrayBuffer());
+  const text=(enc,b)=>new TextDecoder(['windows-1251','utf-16','utf-16be','utf-8'][enc]||'utf-8').decode(b).replace(/\0+$/,'');
+  for(let i=0;i+10<=d.length;){
+    const id=String.fromCharCode(...d.slice(i,i+4)), size=(h[3]===4?sync:plain)(d.slice(i+4,i+8));
+    if(!size||!/^[A-Z0-9]{4}$/.test(id))break;
+    const b=d.slice(i+10,i+10+size);i+=10+size;
+    const key={TIT2:'title',TPE1:'artist',TALB:'album'}[id];
+    if(key)out[key]=text(b[0],b.slice(1));
+    if(id==='APIC'){
+      let p=b.indexOf(0,1);const mime=text(0,b.slice(1,p));p+=2;
+      if(b[0]===1||b[0]===2){while(p+1<b.length&&(b[p]||b[p+1]))p+=2;p+=2}else{while(p<b.length&&b[p])p++;p++}
+      out.art=new Blob([b.slice(p)],{type:mime});
+    }
+  }
+  return out;
+}
+const length=f=>new Promise(ok=>{const a=new Audio(),u=URL.createObjectURL(f),end=d=>{URL.revokeObjectURL(u);ok(d)};
+  a.onloadedmetadata=()=>end(a.duration);a.onerror=()=>end(null);a.src=u});
+
+async function add(input){
+  const found=[...input.files].filter(f=>/\.(mp3|flac|wav|ogg|m4a|aac|opus)$/i.test(f.name));
+  let done=0,bad=0;
+  try{
+    for(const f of found){
+      $('status').textContent=`Импорт: ${++done} из ${found.length}`;
+      const key=f.name+'|'+f.size;
+      if(tracks.some(t=>t.key===key))continue;
+      const duration=await length(f);
+      if(duration===null){bad++;continue}
+      const parts=f.name.replace(/\.[^.]+$/,'').split(' - ');
+      const t={key,title:parts.length>1?parts.slice(1).join(' - '):parts[0],artist:parts.length>1?parts[0]:'Неизвестный исполнитель',album:'',duration,added:Date.now(),...await tags(f).catch(()=>({}))};
+      t.id=await req(store('tracks','readwrite').add(t));
+      await req(store('files','readwrite').put(f,t.id));
+      tracks.push(t);
+    }
+    $('status').textContent=bad?`Не удалось открыть файлов: ${bad}`:found.length?'':'Подходящих аудиофайлов нет';
+  }catch(e){$('status').textContent='Не удалось сохранить: проверьте свободное место на диске. '+e.message}
+  input.value='';render();
+}
+const arts=new Map();
+function art(t){if(!t.art)return'';if(!arts.has(t.id))arts.set(t.id,URL.createObjectURL(t.art));return arts.get(t.id)}
+
+async function load(id,auto=true,pos=0){
+  const t=tracks.find(x=>x.id===id);if(!t)return;
+  const file=await req(store('files').get(id));
+  URL.revokeObjectURL(url);url=URL.createObjectURL(file);cur=id;au.src=url;
+  au.onloadedmetadata=()=>{au.currentTime=pos};
+  if(auto)au.play().catch(()=>{});
+  $('now').replaceChildren(el('div',t.title),el('small',t.artist));$('cover').src=art(t);
+  if(navigator.mediaSession)navigator.mediaSession.metadata=new MediaMetadata({title:t.title,artist:t.artist,album:t.album,artwork:t.art?[{src:art(t)}]:[]});
+  keep();render();
+}
+const toggle=()=>cur==null?queue.length&&load(queue[0]):au.paused?au.play():au.pause();
+function step(d,ended){
+  if(!queue.length)return;
+  let i=queue.indexOf(cur)+d;
+  if(shuf&&queue.length>1){do i=Math.floor(Math.random()*queue.length);while(queue[i]===cur)}
+  else if(ended&&!rep&&i>=queue.length)return;
+  load(queue[(i+queue.length)%queue.length]);
+}
+function flip(name,id){const l=lists[name];l.includes(id)?l.splice(l.indexOf(id),1):l.push(id);keep();render()}
+async function remove(id){
+  await req(store('tracks','readwrite').delete(id));await req(store('files','readwrite').delete(id));
+  tracks=tracks.filter(t=>t.id!==id);queue=queue.filter(x=>x!==id);
+  for(const n in lists)lists[n]=lists[n].filter(x=>x!==id);
+  if(cur===id){au.pause();au.removeAttribute('src');cur=null;$('now').textContent='Ничего не играет';$('cover').src=''}
+  keep();render();
+}
+function render(){
+  const nav=(label,name)=>{const b=btn(label,()=>{view=name;render()});if(view===name)b.className='on';return b};
+  $('nav').replaceChildren(nav('Все треки',null),...Object.keys(lists).map(n=>nav(n,n)),btn('+ Плейлист',()=>{
+    $('name').value='';$('dlg').showModal()}));
+  if(view&&view!==FAV)$('nav').append(btn('Удалить этот плейлист',()=>{if(confirm('Удалить плейлист?')){delete lists[view];view=null;keep();render()}}));
+  const q=$('q').value.toLowerCase(), s=$('sort').value;
+  let shown=view?lists[view].map(id=>tracks.find(t=>t.id===id)).filter(Boolean):[...tracks].sort((a,b)=>s==='added'?b.added-a.added:a[s].localeCompare(b[s]));
+  shown=shown.filter(t=>[t.title,t.artist,t.album].some(v=>v.toLowerCase().includes(q)));
+  $('list').replaceChildren(...(shown.length?shown.map(t=>{
+    const row=el('div',null,'row'),img=el('img',null,'art'),info=el('div',null,'info');img.alt='';if(t.art)img.src=art(t);
+    const name=el('div',t.title);if(t.id===cur)name.style.color='var(--a)';
+    info.append(name,el('small',[t.artist,t.album,fmt(t.duration)].filter(Boolean).join(', ')));
+    info.onclick=()=>{queue=shown.map(x=>x.id);load(t.id)};
+    row.append(img,info,btn(lists[FAV].includes(t.id)?'♥':'♡',()=>flip(FAV,t.id),'Избранное'));
+    const sel=el('select');sel.append(new Option('⋯',''),...Object.keys(lists).filter(n=>n!==FAV&&!lists[n].includes(t.id)).map(n=>new Option('В плейлист: '+n,'+'+n)));
+    if(view){sel.append(new Option('Выше','u'),new Option('Ниже','d'),new Option('Убрать из плейлиста','x'))}
+    sel.append(new Option('Удалить из библиотеки','del'));
+    sel.onchange=()=>{const v=sel.value;
+      if(v[0]==='+')flip(v.slice(1),t.id);else if(v==='x')flip(view,t.id);
+      else if(v==='del')confirm('Удалить трек из библиотеки?')?remove(t.id):render();
+      else{const l=lists[view],i=l.indexOf(t.id),other=shown[shown.indexOf(t)+(v==='u'?-1:1)];
+        if(other){const j=l.indexOf(other.id);[l[i],l[j]]=[l[j],l[i]];keep()}render()}};
+    row.append(sel);return row;
+  }):[el('p',tracks.length?'Здесь пока пусто.':'Нажмите «Добавить папку», чтобы собрать библиотеку.')]));
+}
+$('addF').onclick=()=>$('files').click();$('addD').onclick=()=>$('dir').click();
+$('files').onchange=$('dir').onchange=e=>add(e.target);
+$('q').oninput=$('sort').onchange=render;
+$('pp').onclick=toggle;$('prev').onclick=()=>step(-1);$('next').onclick=()=>step(1);
+const modes=()=>{$('shuf').className=shuf?'on':'';$('rep').className=rep?'on':'';$('rep').textContent='Повтор: '+['нет','все','один'][rep]};
+$('shuf').onclick=()=>{shuf=!shuf;modes();keep()};$('rep').onclick=()=>{rep=(rep+1)%3;modes();keep()};
+$('vol').oninput=e=>{au.volume=e.target.value;keep()};
+$('seek').oninput=e=>{if(au.duration)au.currentTime=e.target.value/1000*au.duration};
+au.onplay=au.onpause=()=>{$('pp').textContent=au.paused?'▶':'⏸';keep()};
+au.ontimeupdate=()=>{$('cur').textContent=fmt(au.currentTime);$('dur').textContent=fmt(au.duration);$('seek').value=au.duration?au.currentTime/au.duration*1000:0;
+  if(Date.now()-saved>3000){saved=Date.now();keep()}};
+au.onended=()=>rep===2?au.play():step(1,true);
+onkeydown=e=>{if(e.code==='Space'&&!/INPUT|SELECT|BUTTON/.test(e.target.tagName)){e.preventDefault();toggle()}};
+if(navigator.mediaSession)for(const [a,f] of Object.entries({play:()=>au.play(),pause:()=>au.pause(),previoustrack:()=>step(-1),nexttrack:()=>step(1)}))navigator.mediaSession.setActionHandler(a,f);
+$('dlg').onclose=()=>{const n=$('name').value.trim();if($('dlg').returnValue==='ok'&&n&&!Object.hasOwn(lists,n)){lists[n]=[];view=n;keep();render()}$('dlg').returnValue=''};
+(async()=>{
+  const open=indexedDB.open('tiho',1);
+  open.onupgradeneeded=()=>{open.result.createObjectStore('tracks',{keyPath:'id',autoIncrement:true});open.result.createObjectStore('files')};
+  db=await req(open);navigator.storage?.persist?.();
+  tracks=await req(store('tracks').getAll());
+  const s=JSON.parse(localStorage.getItem('tiho')||'{}');
+  lists=s.lists||{[FAV]:[]};queue=s.queue||[];shuf=!!s.shuf;rep=s.rep||0;au.volume=$('vol').value=s.vol??0.8;
+  modes();render();if(s.cur!=null)load(s.cur,false,s.pos);
+})().catch(e=>$('status').textContent='Браузер не дал доступ к хранилищу: '+e.message);
+if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js');
+</script></html>
